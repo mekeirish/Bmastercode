@@ -926,7 +926,8 @@ const PREFS = [
   { id:'updateModuleToggle', key:'mastercode_update_module', name:'Notification de mise à jour', desc:'Bandeau « Nouvelle version » avec bouton Recharger.' },
   { id:'hapticModuleToggle', key:'mastercode_haptic_module', name:'Retour haptique', desc:'Vibration légère sur les boutons (Android uniquement).' },
   { id:'themeModuleToggle', key:'mastercode_theme_module', name:'Thème automatique', desc:'La couleur de la barre suit le mode clair ou sombre du téléphone.' },
-  { id:'shortcutsModuleToggle', key:'mastercode_shortcuts_module', name:'Raccourcis d\'icône', desc:'Appui long sur l\'icône (Android) : entrées personnalisées.' }
+  { id:'shortcutsModuleToggle', key:'mastercode_shortcuts_module', name:'Raccourcis d\'icône', desc:'Appui long sur l\'icône (Android) : entrées personnalisées.' },
+  { id:'maskableModuleToggle', key:'mastercode_maskable_module', name:'Icône adaptative Android', desc:'Android découpe l\'icône à sa forme. Désactivé : pas de liseré autour du logo au lancement.' }
 ];
 
 /* ========================================================= DÉPENDANCES ========================================================= */
@@ -2762,11 +2763,14 @@ function buildManifest(appName){
     display:'standalone', background_color:bg, theme_color:bg,
     icons:[
       { src:'icon-192.png', sizes:'192x192', type:'image/png', purpose:'any' },
-      { src:'icon.png', sizes:'512x512', type:'image/png', purpose:'any' },
-      { src:'icon.png', sizes:'512x512', type:'image/png', purpose:'maskable' }
+      { src:'icon.png', sizes:'512x512', type:'image/png', purpose:'any' }
     ]
   };
   if(description) manifest.description = description;
+  /* Icône adaptative Android (optionnelle) : peut faire apparaître un liseré au lancement */
+  if(store.getItem('mastercode_maskable_module') === '1'){
+    manifest.icons.push({ src:'icon.png', sizes:'512x512', type:'image/png', purpose:'maskable' });
+  }
   /* Plein écran optionnel (Android : masque barre d'état et de navigation) */
   if(store.getItem('mastercode_fullscreen_module') === '1'){
     manifest.display = 'fullscreen';
