@@ -884,6 +884,8 @@ const UPLOAD_CONCURRENCY = 3; /* Fichiers envoyés en parallèle */
 const DEFAULT_BG = '#050608';   /* Fond par défaut si l'icône est transparente / non détectable */
 
 const MARK_MOD_START=LT+'!-- mastercode:modules:start -->';
+/* Rognage appliqué à l'icône chargée (4 % de chaque côté) : supprime les bordures collées aux bords */
+const ICON_INSET = 0.04;
 /* Écrans de lancement iOS : [px largeur, px hauteur, css largeur, css hauteur, ratio] */
 const SPLASH_SIZES = [
   [1320,2868,440,956,3],
@@ -1255,14 +1257,46 @@ function detectIconBg(){
 }
 
 /* ========================================================= ICON ========================================================= */
-function renderIcon(img,size){
+function renderIcon(img,size,inset=0){
   const canvas=byId('canvas'); const ctx= canvas.getContext('2d');
   canvas.width=size; canvas.height=size;
-  const side= Math.min( img.width, img.height );
+  const full= Math.min( img.width, img.height );
+  const side= full * (1 - 2 * inset);
   const sx= (img.width-side)/2; const sy= (img.height-side)/2;
   ctx.clearRect(0,0,size,size);
   ctx.drawImage(img, sx, sy, side, side, 0, 0, size, size);
   return canvas.toDataURL('image/png');
+}
+/* Uniformise le fond de l'icône : les pixels proches de la couleur de fond prennent la couleur exacte
+   (fondu progressif vers le logo), la transparence est aplatie sur le fond */
+function flattenIconBg(canvas, hex){
+  const ctx = canvas.getContext('2d');
+  let data;
+  try{ data = ctx.getImageData(0, 0, canvas.width, canvas.height); }catch(e){ return false; }
+  const px = data.data;
+  const n = parseInt(hex.slice(1), 16);
+  const R = (n >> 16) & 255, G = (n >> 8) & 255, B = n & 255;
+  const LOW = 36, HIGH = 72;
+  for(let i = 0; i < px.length; i += 4){
+    const a = px[i + 3] / 255;
+    let r = px[i] * a + R * (1 - a);
+    let g = px[i + 1] * a + G * (1 - a);
+    let b = px[i + 2] * a + B * (1 - a);
+    const dr = r - R, dg = g - G, db = b - B;
+    const d = Math.sqrt(dr * dr + dg * dg + db * db);
+    if(d < HIGH){
+      const t = d <= LOW ? 0 : (d - LOW) / (HIGH - LOW);
+      r = R + dr * t;
+      g = G + dg * t;
+      b = B + db * t;
+    }
+    px[i] = Math.round(r);
+    px[i + 1] = Math.round(g);
+    px[i + 2] = Math.round(b);
+    px[i + 3] = 255;
+  }
+  ctx.putImageData(data, 0, 0);
+  return true;
 }
 function previewIcon(input){
   const file= input.files && input.files[0]; if(!file) return;
@@ -1270,21 +1304,35 @@ function previewIcon(input){
   reader.onload=e=>{
     const img= new Image();
     img.onload=()=>{
-      const url512= renderIcon(img,512);
+      const url512= renderIcon(img,512,ICON_INSET);
       /* Détection du fond AVANT de redessiner le canvas en 192 */
       const detected= detectIconBg();
-      const url192= renderIcon(img,192);
-      icon512= url512.split(',')[1];
+      let final512 = url512;
+      let source512 = img;
+      let inset192 = ICON_INSET;
+      if(detected){
+        const c = byId('canvas');
+        if(flattenIconBg(c, detected)){
+          final512 = c.toDataURL('image/png');
+          source512 = document.createElement('canvas');
+          source512.width = c.width;
+          source512.height = c.height;
+          source512.getContext('2d').drawImage(c, 0, 0);
+          inset192 = 0;
+        }
+      }
+      const url192= renderIcon(source512,192,inset192);
+      icon512= final512.split(',')[1];
       icon192= url192.split(',')[1];
       iconBg= detected || '';
-      byId('iconPreview').src=url512;
+      byId('iconPreview').src=final512;
       byId('iconPreviewWrap').classList.remove('hidden');
       byId('iconClear').classList.add('show');
       byId('iconUpload').classList.add('hidden');
       byId('iconZone').classList.add('has-icon');
       store.setItem(LS_KEYS.ICON_512, icon512);
       store.setItem(LS_KEYS.ICON_192, icon192);
-      store.setItem(LS_KEYS.ICON_PREVIEW, url512);
+      store.setItem(LS_KEYS.ICON_PREVIEW, final512);
       if(iconBg) store.setItem(LS_KEYS.ICON_BG, iconBg); else store.removeItem(LS_KEYS.ICON_BG);
       updateBgPicker();
       toast(detected ? 'Icône enregistrée · fond ' + detected : 'Icône enregistrée · fond par défaut');
