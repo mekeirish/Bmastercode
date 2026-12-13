@@ -927,7 +927,8 @@ const PREFS = [
   { id:'hapticModuleToggle', key:'mastercode_haptic_module', name:'Retour haptique', desc:'Vibration légère sur les boutons (Android uniquement).' },
   { id:'themeModuleToggle', key:'mastercode_theme_module', name:'Thème automatique', desc:'La couleur de la barre suit le mode clair ou sombre du téléphone.' },
   { id:'shortcutsModuleToggle', key:'mastercode_shortcuts_module', name:'Raccourcis d\'icône', desc:'Appui long sur l\'icône (Android) : entrées personnalisées.' },
-  { id:'maskableModuleToggle', key:'mastercode_maskable_module', name:'Icône adaptative Android', desc:'Android découpe l\'icône à sa forme. Désactivé : pas de liseré autour du logo au lancement.' }
+  { id:'maskableModuleToggle', key:'mastercode_maskable_module', name:'Icône adaptative Android', desc:'Android découpe l\'icône à sa forme. Désactivé : pas de liseré autour du logo au lancement.' },
+  { id:'privateRepoToggle', key:'mastercode_private_repo', name:'Dépôt privé', desc:'Nouveaux dépôts créés en privé (public par défaut). Sans effet sur un dépôt existant. GitHub Pages sur dépôt privé exige un compte payant.' }
 ];
 
 /* ========================================================= DÉPENDANCES ========================================================= */
@@ -960,6 +961,8 @@ const store=(()=>{
 
 /* ========================================================= STATE ========================================================= */
 let liveOwner='';
+/* true quand GitHub Pages est refusé sur un dépôt privé (compte gratuit) */
+let pagesUnavailable = false;
 let liveRepo='';
 let deploymentInterval=null;
 let progressInterval=null;
@@ -1869,7 +1872,7 @@ async function ensureRepo(token, owner, repo){
   updateStatus('Création du dépôt GitHub...');
   const create= await ghFetch(`${GH_API}/user/repos`,{
     method:'POST', headers: ghHeaders(token),
-    body: JSON.stringify({ name:repo, auto_init:true })
+    body: JSON.stringify({ name:repo, auto_init:true, private: store.getItem('mastercode_private_repo') === '1' })
   });
   if(!create.ok){ throw new Error(`Création du dépôt échouée : ${ await ghErrorMessage(create) }`); }
 }
@@ -2001,11 +2004,19 @@ async function commitFiles(token, owner, repo, files, message){
 }
 
 async function ensurePages(token, owner, repo){
+  pagesUnavailable = false;
   const resp= await ghFetch(`${GH_API}/repos/${owner}/${repo}/pages`,{
     method:'POST', headers: ghHeaders(token),
     body: JSON.stringify({ source:{ branch:'main', path:'/' } })
   });
   if(resp.ok || resp.status===409) return;
+  /* Dépôt privé + compte gratuit : Pages impossible, ce n'est pas une erreur de forge */
+  const info = await ghFetch(`${GH_API}/repos/${owner}/${repo}`,{ headers: ghHeaders(token) });
+  if(info.ok && ( await info.json() ).private){
+    pagesUnavailable = true;
+    updateStatus('ℹ️ Dépôt privé : GitHub Pages indisponible sur ce compte.');
+    return;
+  }
   throw new Error(`Activation de GitHub Pages échouée : ${ await ghErrorMessage(resp) }`);
 }
 
@@ -2971,6 +2982,14 @@ function stopDeploymentWatch(){
 
 async function watchDeployment(token, since) {
   stopDeploymentWatch();
+  if (pagesUnavailable) {
+    setLed('green');
+    finishProgress(true);
+    byId('liveOpenBtn').disabled = true;
+    byId('liveStatusTitle').textContent = 'Fichiers envoyés';
+    byId('liveStatusText').textContent = 'Dépôt privé · Pages indisponible';
+    return;
+  }
   const startedAt = Date.now();
   const maxMs = 4 * 60 * 1000;
   const siteUrl = `https://${liveOwner.toLowerCase()}.github.io/${liveRepo}/`;
