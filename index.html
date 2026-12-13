@@ -858,6 +858,43 @@ button{ -webkit-user-select:none; user-select:none; }
     <button type="button" class="logo-validate" onclick="confirmLogoPrompt()">✨ COPIER LE PROMPT</button>
   </div>
 </div>
+<div id="licOverlay" class="overlay" onclick="closeLicModal()"></div>
+<div id="licModal" class="modal glass">
+  <div class="modal-body">
+    <div class="modal-head">
+      <div class="modal-head-left">
+        <div class="modal-icon">🔑</div>
+        <div>
+          <div class="modal-sub">Version payante</div>
+          <div class="modal-title">Licence de la PWA</div>
+        </div>
+      </div>
+      <button class="modal-close" onclick="closeLicModal()">×</button>
+    </div>
+    <form id="licForm" onsubmit="return false">
+      <input type="text" name="username" autocomplete="username" value="licences-admin" style="display:none">
+      <label class="field-label" for="licPass">Mot de passe admin des licences</label>
+      <input id="licPass" name="password" class="field" type="password" autocomplete="current-password">
+      <details class="pref-extra">
+        <summary class="field-label" style="cursor:pointer">Réglages (déjà remplis)</summary>
+        <label class="field-label" for="licUrl" style="margin-top:10px">Adresse du Worker de licences</label>
+        <input id="licUrl" class="field" type="text" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <label class="field-label" for="licName" style="margin-top:10px">Nom du produit (affiché dans Workode)</label>
+        <input id="licName" class="field" type="text" autocomplete="off" spellcheck="false">
+        <label class="field-label" for="licId" style="margin-top:10px">Identifiant du produit (définitif)</label>
+        <input id="licId" class="field" type="text" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <label class="field-label" for="licPrefix" style="margin-top:10px">Préfixe des clés (définitif)</label>
+        <input id="licPrefix" class="field" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false">
+        <label class="field-label" for="licDevices" style="margin-top:10px">Appareils par clé</label>
+        <input id="licDevices" class="field" type="text" inputmode="numeric">
+        <label class="field-label" for="licDays" style="margin-top:10px">Tolérance hors ligne (jours)</label>
+        <input id="licDays" class="field" type="text" inputmode="numeric">
+      </details>
+      <button type="submit" id="licOk" class="logo-validate" onclick="licValidate()">🔑 VALIDER</button>
+      <p id="licMsg" class="pref-desc" style="margin-top:10px;font-size:11px" hidden></p>
+    </form>
+  </div>
+</div>
 
 <canvas id="canvas" class="hidden"></canvas>
 
@@ -1665,6 +1702,7 @@ function renderPrefs(){
     row.querySelector('input').onchange = (e) => onPrefChange(p.key, e.target.checked);
     list.appendChild(row);
   });
+  renderLicenceRow(list);
   byId('prefOrientation').value = store.getItem('mastercode_orientation') || 'auto';
   byId('prefShortcuts').value = store.getItem('mastercode_shortcuts_list') || '';
   byId('prefShortcutsBox').classList.toggle('hidden', store.getItem('mastercode_shortcuts_module') !== '1');
@@ -1691,6 +1729,307 @@ function updatePrefBadge(){
   if(o === 'portrait' || o === 'landscape') n++;
   badge.textContent = n;
   badge.classList.toggle('show', n > 0);
+}
+/* ========================================================= LICENCE (VERSION PAYANTE) ========================================================= */
+/* Adresse proposée tant qu'aucune autre n'a été validée */
+const LIC_DEFAULT_URL = 'https://licences.mmm1747lb.workers.dev';
+const LIC_MARK_START = LT + '!-- mastercode:licence:start -->';
+const LIC_MARK_END = LT + '!-- mastercode:licence:end -->';
+/* La licence est propre à chaque projet (nom du dépôt) */
+function licStorageKey(name){
+  return 'mastercode_lic_' + name.toLowerCase();
+}
+/* Licence validée pour le projet affiché, ou null */
+function licCurrent(){
+  const name = sanitizeRepoName(byId('appName').value);
+  if(!name) return null;
+  try{
+    const data = JSON.parse(store.getItem(licStorageKey(name)) || 'null');
+    return data && data.code && data.product ? data : null;
+  }catch(e){
+    return null;
+  }
+}
+/* Facturo → facturo-mobile, préfixe FACTUROM */
+function licSuggest(name){
+  let id = (name.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '').slice(0, 24) || 'app') + '-mobile';
+  const firstWord = name.split(/[-_.\s]+/)[0].toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const base = (firstWord.length >= 2 ? firstWord : name.toUpperCase().replace(/[^A-Z0-9]/g, '')) || 'APP';
+  return { name: name + '-Mobile', id, prefix: base.slice(0, 11) + 'M' };
+}
+function licMsg(text){
+  const el = byId('licMsg');
+  el.textContent = text;
+  el.hidden = !text;
+}
+/* Ligne « Licence » dans les préférences : état propre au projet affiché */
+function renderLicenceRow(list){
+  const name = sanitizeRepoName(byId('appName').value);
+  const licence = licCurrent();
+  let desc = 'Écran « Entre ta clé » avant l\'app. Clés gérées dans Workode.';
+  if(!name) desc = 'Donne d\'abord un nom au projet.';
+  if(licence){
+    const p = licence.product;
+    desc = '✅ ' + p.name + ' · clés ' + p.prefix + '-XXXX-XXXX · ' + p.maxDevices + ' appareils · ' + p.offlineDays + ' j hors ligne';
+  }
+  const row = document.createElement('label');
+  row.className = 'pref-row';
+  row.innerHTML = `
+    <div class="pref-info">
+      <div class="pref-name">🔑 Licence (version payante)</div>
+      <div class="pref-desc">${escapeHtml(desc)}</div>
+    </div>
+    <input type="checkbox" id="licToggle" ${licence ? 'checked' : ''}>
+    <span class="pref-track"></span>
+  `;
+  row.querySelector('input').onchange = (e) => onLicenceToggle(e.target.checked);
+  list.appendChild(row);
+}
+function onLicenceToggle(enabled){
+  const name = sanitizeRepoName(byId('appName').value);
+  haptic(6);
+  if(enabled){
+    if(!name){ toast('Nom du projet manquant', true); renderPrefs(); return; }
+    openLicModal();
+    return;
+  }
+  if(!confirm('Désactiver la licence pour « ' + name + ' » ?\n\nLa prochaine forge sera gratuite (sans écran de clé). Les clés déjà vendues restent dans Workode.')){
+    renderPrefs();
+    return;
+  }
+  store.removeItem(licStorageKey(name));
+  renderPrefs();
+  toast('Licence désactivée pour ' + name);
+}
+function openLicModal(){
+  const name = sanitizeRepoName(byId('appName').value);
+  const licence = licCurrent();
+  const suggestion = licSuggest(name);
+  byId('licUrl').value = licence ? licence.url : (store.getItem('mastercode_lic_url') || LIC_DEFAULT_URL);
+  byId('licPass').value = '';
+  byId('licName').value = licence ? licence.product.name : suggestion.name;
+  byId('licId').value = licence ? licence.product.id : suggestion.id;
+  byId('licPrefix').value = licence ? licence.product.prefix : suggestion.prefix;
+  byId('licDevices').value = licence ? licence.product.maxDevices : 2;
+  byId('licDays').value = licence ? licence.product.offlineDays : 7;
+  licMsg('');
+  byId('licModal').classList.add('open');
+  byId('licOverlay').classList.add('open');
+  setTimeout(() => byId('licPass').focus(), 80);
+}
+function closeLicModal(){
+  byId('licModal').classList.remove('open');
+  byId('licOverlay').classList.remove('open');
+  byId('licPass').value = '';
+  if(byId('prefModal').classList.contains('open')) renderPrefs();
+}
+/* Appel admin au Worker de licences (le mot de passe ne sert qu'à cet appel) */
+async function licWorker(url, password, method, path, body){
+  let res;
+  try{
+    res = await fetch(url + path, {
+      method,
+      headers: Object.assign({ Authorization: 'Bearer ' + password }, body ? { 'Content-Type': 'application/json' } : {}),
+      body: body ? JSON.stringify(body) : undefined
+    });
+  }catch(e){
+    throw new Error('Worker de licences injoignable : vérifie l\'adresse.');
+  }
+  const data = await res.json().catch(() => ({}));
+  if(res.status === 401) throw new Error('Mot de passe admin refusé.');
+  if(/Route admin inconnue/.test(data.error || '')) throw new Error('Worker de licences trop ancien : dans Workode, onglet Licences, touche « Installer / mettre à jour ».');
+  if(!res.ok) throw new Error(data.error || ('Erreur HTTP ' + res.status));
+  return data;
+}
+/* Crée ou met à jour le produit (type PWA) sur le Worker, puis récupère le module de licence */
+async function licValidate(){
+  const name = sanitizeRepoName(byId('appName').value);
+  if(!name) return licMsg('❌ Donne d\'abord un nom au projet.');
+  const url = byId('licUrl').value.trim().replace(/\/+$/, '');
+  const password = byId('licPass').value;
+  const product = {
+    name: byId('licName').value.trim() || name,
+    id: byId('licId').value.trim().toLowerCase(),
+    prefix: byId('licPrefix').value.trim().toUpperCase(),
+    type: 'pwa',
+    maxDevices: parseInt(byId('licDevices').value, 10),
+    offlineDays: parseInt(byId('licDays').value, 10)
+  };
+  if(!/^https:\/\/[^\s/]+$/.test(url)) return licMsg('❌ Adresse invalide : https://licences.ton-sous-domaine.workers.dev');
+  if(!password) return licMsg('❌ Tape le mot de passe admin des licences.');
+
+  const btn = byId('licOk');
+  btn.disabled = true;
+  licMsg('Connexion au Worker de licences...');
+  try{
+    await licWorker(url, password, 'GET', '/admin/ping');
+    const list = await licWorker(url, password, 'GET', '/admin/products');
+    const existing = (list.products || []).find(p => p.id === product.id);
+    if(existing && existing.type === 'exe') throw new Error('Le produit « ' + product.id + ' » est un EXE : choisis un autre identifiant.');
+    /* Produit déjà créé : son préfixe et son type ne changent jamais */
+    if(existing){
+      product.prefix = existing.prefix;
+      product.type = existing.type;
+    }
+
+    const saved = await licWorker(url, password, 'PUT', '/admin/products/' + encodeURIComponent(product.id), product);
+    const kit = await licWorker(url, password, 'GET', '/admin/kit?product=' + encodeURIComponent(product.id));
+    if(kit.language !== 'js' || !/const Licence\s*=/.test(kit.code)) throw new Error('Module de licence reçu invalide.');
+
+    store.setItem(licStorageKey(name), JSON.stringify({ url, product: saved.product, code: kit.code, at: Date.now() }));
+    store.setItem('mastercode_lic_url', url);
+    byId('licPass').value = '';
+    closeLicModal();
+    toast('Licence prête · clés ' + saved.product.prefix + '-XXXX-XXXX');
+  }catch(e){
+    licMsg('❌ ' + e.message);
+  }finally{
+    btn.disabled = false;
+  }
+}
+/* Code ajouté à la PWA : masquage dans le head (rien ne s'affiche avant la vérification),
+   puis module de licence + écran « Activer la licence » en fin de body */
+function buildLicenceBlocks(licence){
+  const prefix = escapeHtml(licence.product.prefix);
+  const code = licence.code.replace(/<\/script/gi, '<\\/script');
+  const head = LIC_MARK_START + '\n' +
+    '<style id="mc-licence-pre">html.mc-lic-wait body{visibility:hidden}html.mc-lic-wait #mc-licence{visibility:visible}</style>\n' +
+    TAG_S + "document.documentElement.classList.add('mc-lic-wait');" + TAG_E + '\n' +
+    LIC_MARK_END;
+  const body = `
+<style id="mc-licence-style">
+#mc-licence{
+  position:fixed;
+  inset:0;
+  z-index:2147483600;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  padding:24px;
+  background:#07090d;
+  font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+}
+#mc-licence,
+#mc-licence *{
+  box-sizing:border-box;
+}
+#mc-licence .mc-lic-card{
+  width:100%;
+  max-width:360px;
+  display:flex;
+  flex-direction:column;
+  align-items:center;
+  gap:12px;
+  padding:26px 20px;
+  border-radius:22px;
+  background:linear-gradient(160deg,#171a21,#0e1015);
+  border:1px solid rgba(232,184,76,.28);
+  color:#f1f5f9;
+  text-align:center;
+}
+#mc-licence .mc-lic-icon{
+  width:56px;
+  height:56px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  border-radius:18px;
+  background:rgba(232,184,76,.12);
+  border:1px solid rgba(232,184,76,.35);
+  font-size:26px;
+}
+#mc-licence .mc-lic-title{
+  font-size:18px;
+  font-weight:800;
+}
+#mc-licence .mc-lic-msg{
+  min-height:18px;
+  color:#94a3b8;
+  font-size:13px;
+  line-height:1.45;
+}
+#mc-licence input{
+  width:100%;
+  height:52px;
+  padding:0 14px;
+  border-radius:14px;
+  border:1px solid rgba(255,255,255,.14);
+  background:rgba(0,0,0,.35);
+  color:#f8fafc;
+  font:700 17px/1 ui-monospace,Menlo,Consolas,monospace;
+  letter-spacing:.06em;
+  text-align:center;
+  text-transform:uppercase;
+  outline:none;
+}
+#mc-licence input:focus{
+  border-color:rgba(232,184,76,.7);
+}
+#mc-licence button{
+  width:100%;
+  height:52px;
+  border:0;
+  border-radius:14px;
+  background:linear-gradient(135deg,#f5d88f,#e8b84c);
+  color:#17130a;
+  font:800 14px/1 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+  letter-spacing:.05em;
+  cursor:pointer;
+}
+#mc-licence button:disabled{
+  opacity:.55;
+}
+#mc-licence.mc-lic-checking input,
+#mc-licence.mc-lic-checking button{
+  display:none;
+}
+</style>
+<div id="mc-licence" class="mc-lic-checking" role="dialog" aria-modal="true">
+  <div class="mc-lic-card">
+    <div class="mc-lic-icon">🔑</div>
+    <div class="mc-lic-title">Activer la licence</div>
+    <div class="mc-lic-msg" id="mc-lic-msg">Vérification de la licence...</div>
+    <input id="mc-lic-key" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="${prefix}-XXXX-XXXX">
+    <button type="button" id="mc-lic-btn">ACTIVER</button>
+  </div>
+</div>
+${TAG_S}
+${code}
+(function(){
+  var root = document.documentElement;
+  var gate = document.getElementById('mc-licence');
+  var msg = document.getElementById('mc-lic-msg');
+  var input = document.getElementById('mc-lic-key');
+  var btn = document.getElementById('mc-lic-btn');
+  if(!gate || typeof Licence === 'undefined') return;
+  function unlock(){
+    root.classList.remove('mc-lic-wait');
+    gate.remove();
+  }
+  function ask(reason){
+    gate.classList.remove('mc-lic-checking');
+    msg.textContent = Licence.reasonText(reason);
+    if(!input.value) input.value = Licence.savedKey();
+  }
+  btn.addEventListener('click', async function(){
+    var key = input.value.trim();
+    if(!key){ msg.textContent = 'Entre ta clé de licence.'; input.focus(); return; }
+    btn.disabled = true;
+    msg.textContent = 'Activation...';
+    var result = await Licence.activate(key);
+    btn.disabled = false;
+    if(result.ok) unlock();
+    else msg.textContent = Licence.reasonText(result.reason);
+  });
+  input.addEventListener('keydown', function(e){ if(e.key === 'Enter') btn.click(); });
+  Licence.check().then(function(result){
+    if(result.ok) unlock();
+    else ask(result.reason);
+  }).catch(function(){ ask('network'); });
+})();
+${TAG_E}
+`;
+  return { head, body };
 }
 
 /* ========================================================= SESSIONS ========================================================= */
@@ -2606,6 +2945,15 @@ input,textarea,[contenteditable="true"]{
 <\/script>
     `);
   }
+  /* Licence optionnelle (version payante) : écran d'activation avant l'app */
+  const licence = licCurrent();
+  html = html.replace(new RegExp(LIC_MARK_START + '[\\s\\S]*?' + LIC_MARK_END + '\\n?', 'g'), '');
+  if(licence){
+    const lic = buildLicenceBlocks(licence);
+    html = insertInHead(html, lic.head);
+    blocks.push(lic.body);
+    updateStatus('🔑 Licence ajoutée : clés ' + licence.product.prefix + '-XXXX-XXXX.');
+  }
   /* Module d'installation optionnel */
   if(store.getItem('mastercode_install_module') === '1'){
     blocks.push(`
@@ -3403,7 +3751,7 @@ if(initDescription) byId('appDescription').value = initDescription;
 
 /* Escape */
 document.addEventListener('keydown', e=>{
-  if(e.key==='Escape'){ closeSwModal(); closeSessionsModal(); closePrefModal(); closeLogoModal(); }
+  if(e.key==='Escape'){ closeSwModal(); closeSessionsModal(); closePrefModal(); closeLogoModal(); closeLicModal(); }
 });
 
 </script>
