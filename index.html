@@ -965,7 +965,8 @@ const PREFS = [
   { id:'themeModuleToggle', key:'mastercode_theme_module', name:'Thème automatique', desc:'La couleur de la barre suit le mode clair ou sombre du téléphone.' },
   { id:'shortcutsModuleToggle', key:'mastercode_shortcuts_module', name:'Raccourcis d\'icône', desc:'Appui long sur l\'icône (Android) : entrées personnalisées.' },
   { id:'maskableModuleToggle', key:'mastercode_maskable_module', name:'Icône adaptative Android', desc:'Android découpe l\'icône à sa forme. Désactivé : pas de liseré autour du logo au lancement.' },
-  { id:'privateRepoToggle', key:'mastercode_private_repo', name:'Dépôt privé', desc:'Nouveaux dépôts créés en privé (public par défaut). Sans effet sur un dépôt existant. GitHub Pages sur dépôt privé exige un compte payant.' }
+  { id:'privateRepoToggle', key:'mastercode_private_repo', name:'Dépôt privé', desc:'Nouveaux dépôts créés en privé (public par défaut). Sans effet sur un dépôt existant. GitHub Pages sur dépôt privé exige un compte payant.' },
+  { id:'autoDepsToggle', key:'mastercode_auto_deps', name:'Ajout auto des bibliothèques', desc:'Ajoute jQuery, Lodash, Vue, React… (CDN) si le code semble les utiliser. Désactivé : le code est envoyé tel quel.' }
 ];
 
 /* ========================================================= DÉPENDANCES ========================================================= */
@@ -988,10 +989,29 @@ const KNOWN_DEPENDENCIES = {
 /* ========================================================= STORAGE ========================================================= */
 const store=(()=>{
   const mem={}; let ls=null;
+  let lastWarn=0;
   try{ ls=localStorage; ls.setItem('__mc_test','1'); ls.removeItem('__mc_test'); }catch(e){ ls=null; }
+  const inMem= k => Object.prototype.hasOwnProperty.call(mem,k);
+  /* Stockage plein : prévenir au lieu de perdre la saisie en silence */
+  const warnFull= () => {
+    if(Date.now()-lastWarn < 15000) return;
+    lastWarn= Date.now();
+    setTimeout(()=>toast('Stockage du navigateur plein : saisie non conservée', true), 0);
+  };
   return{
-    getItem(k){ try{ if(ls) return ls.getItem(k); }catch(e){} return Object.prototype.hasOwnProperty.call(mem,k) ? mem[k] : null; },
-    setItem(k,v){ try{ if(ls){ ls.setItem(k,v); return; } }catch(e){} mem[k]=String(v); },
+    getItem(k){
+      if(inMem(k)) return mem[k];
+      try{ if(ls) return ls.getItem(k); }catch(e){}
+      return null;
+    },
+    /* Renvoie true si la valeur est réellement enregistrée sur le téléphone */
+    setItem(k,v){
+      try{
+        if(ls){ ls.setItem(k,v); delete mem[k]; return true; }
+      }catch(e){ warnFull(); }
+      mem[k]=String(v);
+      return false;
+    },
     removeItem(k){ try{ if(ls) ls.removeItem(k); }catch(e){} delete mem[k]; }
   };
 })();
@@ -1099,10 +1119,11 @@ function escapeHtml(s){
 }
 function classifyLog(msg){
   const m = msg.trim();
-  if(m.startsWith('✅') || /réussie|terminé|déployé|accessible|injecté|forgée/i.test(m)) return 'ok';
+  if(m.startsWith('❌')) return 'err';
   if(m.startsWith('⚠️')) return 'warn';
-  if(m.startsWith('❌') || /erreur/i.test(m)) return 'err';
   if(m.startsWith('---')) return 'info';
+  if(m.startsWith('✅') || /réussie|terminé|déployé|injecté|forgée/i.test(m)) return 'ok';
+  if(/erreur/i.test(m)) return 'err';
   if(/Upload|Activation|Création|Authentification|Injection|Génération/i.test(m)) return 'info';
   return '';
 }
@@ -1598,6 +1619,8 @@ async function confirmLogoPrompt(){
 
 /* ========================================================= DÉTECTION DÉPENDANCES ========================================================= */
 function detectDependencies(silent=false){
+  /* Mode automatique (FORGER / INJECTER) : uniquement si l'option est activée */
+  if(silent && store.getItem('mastercode_auto_deps') !== '1') return { missing: [] };
   try {
     const code = byId('htmlInput').value;
     if(!code.trim()) return { missing: [] };
@@ -2033,17 +2056,58 @@ ${TAG_E}
 }
 
 /* ========================================================= SESSIONS ========================================================= */
+/* Projets rangés dans IndexedDB : localStorage est limité à environ 5 Mo,
+   partagés entre toutes les PWA de mekeirish.github.io */
+let sessionsCache = [];
+function sessionsDb(mode, action){
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open('mastercode', 1);
+    open.onupgradeneeded = () => open.result.createObjectStore('data');
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result;
+      const tx = db.transaction('data', mode);
+      const req = action(tx.objectStore('data'));
+      tx.oncomplete = () => { db.close(); resolve(req.result); };
+      tx.onabort = () => { db.close(); reject(tx.error); };
+    };
+  });
+}
+/* Lit les projets et déplace ceux de l'ancien stockage (effacés seulement après copie réussie) */
+async function loadSessions(){
+  let old = [];
+  try{ old = JSON.parse(store.getItem(LS_KEYS.SESSIONS) || '[]') || []; }catch(e){}
+  try{
+    const saved = ( await sessionsDb('readonly', s => s.get('sessions')) ) || [];
+    const missing = old.filter(o => !saved.some(s => s.name === o.name));
+    sessionsCache = saved.concat(missing);
+    if(missing.length) await sessionsDb('readwrite', s => s.put(sessionsCache, 'sessions'));
+    if(old.length) store.removeItem(LS_KEYS.SESSIONS);
+  }catch(e){
+    console.warn('IndexedDB indisponible :', e);
+    if(!sessionsCache.length) sessionsCache = old;
+  }
+}
 function getSessions(){
-  try {
-    const raw = store.getItem(LS_KEYS.SESSIONS);
-    if(!raw) return [];
-    return JSON.parse(raw);
-  } catch(e){ return []; }
+  return sessionsCache.slice();
 }
-function setSessions(arr){
-  try { store.setItem(LS_KEYS.SESSIONS, JSON.stringify(arr)); } catch(e){}
+/* Renvoie true si l'enregistrement a réussi */
+async function setSessions(arr){
+  try{
+    await sessionsDb('readwrite', s => s.put(arr, 'sessions'));
+    sessionsCache = arr;
+    return true;
+  }catch(e){
+    console.warn('Sauvegarde des projets :', e);
+    return false;
+  }
 }
-function openSessionsModal(){ renderSessions(); byId('sessionsModal').classList.add('open'); byId('sessionsOverlay').classList.add('open'); }
+async function openSessionsModal(){
+  byId('sessionsModal').classList.add('open');
+  byId('sessionsOverlay').classList.add('open');
+  await loadSessions();
+  renderSessions();
+}
 function closeSessionsModal(){ byId('sessionsModal').classList.remove('open'); byId('sessionsOverlay').classList.remove('open'); }
 function renderSessions(){
   const list = byId('sessionList');
@@ -2072,10 +2136,11 @@ function renderSessions(){
     list.appendChild(item);
   });
 }
-function saveCurrentAsSession(){
+async function saveCurrentAsSession(){
   const name = byId('appName').value.trim();
   if(!name){ toast('Nom du projet manquant', true); return; }
   const html = byId('htmlInput').value;
+  await loadSessions();
   const sessions = getSessions();
   const existingIdx = sessions.findIndex(s => s.name === name);
   const entry = {
@@ -2084,18 +2149,15 @@ function saveCurrentAsSession(){
     icon512: icon512 || '',
     icon192: icon192 || '',
     iconBg: iconBg || '',
-    iconPreview: byId('iconPreview').src || '',
     savedAt: Date.now()
   };
-  if(existingIdx !== -1){
-    sessions[existingIdx] = entry;
-    toast('Projet "' + name + '" mis à jour');
-  } else {
-    sessions.unshift(entry);
-    toast('Projet "' + name + '" sauvegardé');
+  if(existingIdx !== -1) sessions[existingIdx] = entry;
+  else sessions.unshift(entry);
+  if(!( await setSessions(sessions) )){
+    toast('Projet non sauvegardé : stockage plein ou bloqué', true);
+    return;
   }
-  if(sessions.length > 20) sessions.length = 20;
-  setSessions(sessions);
+  toast('Projet "' + name + '" ' + (existingIdx !== -1 ? 'mis à jour' : 'sauvegardé'));
   renderSessions();
 }
 function loadSession(idx){
@@ -2139,12 +2201,12 @@ function loadSession(idx){
   toast('Projet "' + s.name + '" chargé');
   updateStatus('✅ Projet "' + s.name + '" chargé');
 }
-function deleteSession(idx){
-  if(!confirm('Supprimer ce projet ?')) return;
+async function deleteSession(idx){
   const sessions = getSessions();
   const name = sessions[idx]?.name || 'Projet';
+  if(!confirm('Supprimer le projet "' + name + '" ?')) return;
   sessions.splice(idx, 1);
-  setSessions(sessions);
+  if(!( await setSessions(sessions) )){ toast('Suppression impossible', true); return; }
   renderSessions();
   toast('Projet "' + name + '" supprimé');
 }
@@ -2160,8 +2222,10 @@ function utf8ToBase64(str){
 }
 
 /* ========================================================= REPO NAME ========================================================= */
+/* Accents remplacés par la lettre simple : « Épicerie » → « Epicerie » */
 function sanitizeRepoName(name){
-  return name.trim().replace(/\s+/g,'-').replace(/[^A-Za-z0-9._-]/g,'').replace(/^\.+/,'');
+  return name.normalize('NFD').replace(/[\u0300-\u036f]/g,'')
+    .trim().replace(/\s+/g,'-').replace(/[^A-Za-z0-9._-]/g,'').replace(/^\.+/,'');
 }
 
 /* ========================================================= GITHUB HEADERS ========================================================= */
@@ -2363,7 +2427,7 @@ async function ensurePages(token, owner, repo){
 function insertInHead(html, block){
   const close= html.search( new RegExp( LT+'/head>', 'i' ) );
   if(close!==-1){ return( html.slice(0,close)+ block+ '\n'+ html.slice(close) ); }
-  const headOpen= html.match( new RegExp( LT+'head[^>]*>', 'i' ) );
+  const headOpen= html.match( new RegExp( LT+'head(\\s[^>]*)?>', 'i' ) );
   if(headOpen){ const i= headOpen.index+ headOpen[0].length; return( html.slice(0,i)+ '\n'+ block+ html.slice(i) ); }
   const htmlOpen= html.match( new RegExp( LT+'html[^>]*>', 'i' ) );
   if(htmlOpen){ const i= htmlOpen.index+ htmlOpen[0].length; return( html.slice(0,i)+ '\n'+ HEAD_O+ '\n'+ block+ '\n'+ HEAD_C+ html.slice(i) ); }
@@ -2566,6 +2630,11 @@ function buildPwaHtml(source, owner, repo){
   const oldModules= new RegExp( MARK_MOD_START+ '[\\s\\S]*?(?='+ LT+ '/body>|$)', 'i' );
   html= html.replace( oldModules, '' );
 
+  /* Titre et balises : on ne travaille que dans le head, le reste du code n'est jamais modifié */
+  const headEnd= html.search( new RegExp( LT+'/head>', 'i' ) );
+  const afterHead= headEnd===-1 ? '' : html.slice(headEnd);
+  if(headEnd!==-1) html= html.slice(0, headEnd);
+
   const bg = getBg();
   const headTags=[];
   const baseUrl = (owner && repo) ? `https://${owner.toLowerCase()}.github.io/${repo}/` : '';
@@ -2642,6 +2711,7 @@ function buildPwaHtml(source, owner, repo){
   if(!/<meta[^>]+name=["']apple-mobile-web-app-status-bar-style["']/i.test(html)) headTags.push('<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">');
   if(!/<link[^>]+rel=["']apple-touch-icon["']/i.test(html)) headTags.push('<link rel="apple-touch-icon" href="./icon.png">');
   if(icon512 && !/apple-touch-startup-image/i.test(html)) headTags.push(splashLinks());
+  html= html+ afterHead;
   if(headTags.length) html= insertInHead(html, headTags.join('\n'));
 
   const blocks=[MARK_MOD_START];
@@ -2854,7 +2924,6 @@ input,textarea,[contenteditable="true"]{
 </div>
 <script>
 (function(){
-  if(!('serviceWorker' in navigator)) return;
   var el = document.getElementById('mastercode-update');
   var btn = document.getElementById('mastercode-update-btn');
   if(!el || !btn) return;
@@ -2889,20 +2958,26 @@ input,textarea,[contenteditable="true"]{
       if(ctx.state === 'suspended') ctx.resume().catch(function(){});
     }catch(e){}
   }, { once:true });
-  var had = !!navigator.serviceWorker.controller;
-  navigator.serviceWorker.addEventListener('controllerchange', function(){
-    if(had){
+  /* Compare la date de la page ouverte à celle du site : marche après FORGER, INJECTER ou un envoi par Hubcode */
+  var opened = Date.parse(document.lastModified);
+  var shown = false;
+  function check(){
+    if(shown || !navigator.onLine) return;
+    fetch('./index.html', { method:'HEAD', cache:'no-store' }).then(function(r){
+      var online = r.ok ? Date.parse(r.headers.get('last-modified') || '') : 0;
+      if(shown || !online || online <= opened + 1000) return;
+      shown = true;
       el.classList.add('show');
       beep([523.25, 783.99]);
-    }
-    had = true;
-  });
-  document.addEventListener('visibilitychange', function(){
-    if(document.visibilityState !== 'visible') return;
-    navigator.serviceWorker.getRegistration().then(function(r){
-      if(r) r.update().catch(function(){});
     }).catch(function(){});
+  }
+  document.addEventListener('visibilitychange', function(){
+    if(document.visibilityState === 'visible') check();
   });
+  setInterval(function(){
+    if(document.visibilityState === 'visible') check();
+  }, 300000);
+  setTimeout(check, 3000);
   btn.addEventListener('click', function(){ location.reload(); });
 })();
 <\/script>
@@ -3185,8 +3260,8 @@ input,textarea,[contenteditable="true"]{
 function buildManifest(appName){
   /* background_color = écran de lancement Android/Chrome (icône centrée sur ce fond) */
   const bg = getBg();
-  const title = appName;
-  const shortName = title.length > 12 ? title.slice(0, 12) : title;
+  const title = byId('appName').value.trim() || appName;
+  const shortName = title.length > 12 ? title.slice(0, 12).trim() : title;
   const description = (store.getItem(LS_KEYS.DESCRIPTION) || '').trim();
   const manifest = {
     name:title, short_name:shortName, start_url:'./', scope:'./',
@@ -3197,7 +3272,8 @@ function buildManifest(appName){
     ]
   };
   if(description) manifest.description = description;
-  manifest.id = './';
+  /* Pas de champ « id » : par défaut c'est l'adresse de l'app, donc unique.
+     « ./ » donnait la même identité à toutes les apps du site */
   manifest.lang = ((navigator.language || 'fr').toLowerCase().split('-')[0]) || 'fr';
   /* Icône adaptative Android (optionnelle) : logo recentré dans la zone sûre (icon-maskable.png) */
   if(store.getItem('mastercode_maskable_module') === '1'){
@@ -3237,62 +3313,93 @@ function buildServiceWorker(appName){
   return[
     `const PREFIX=${JSON.stringify(prefix)};`,
     `const CACHE=${JSON.stringify(cacheName)};`,
+    `const LIBS=PREFIX+'libs';`,
     `const ASSETS=['./','./index.html','./manifest.json','./icon.png','./icon-192.png'];`,
-    `const TIMEOUT=4000;`,
+    `const TIMEOUT=2500;`,
+    ``,
+    `/* Bibliothèques externes gardées pour le hors ligne : fichiers js, css, polices et CDN connus */`,
+    `function isLib(url){`,
+    `  return url.protocol==='https:'&&url.origin!==self.location.origin&&`,
+    `    (/\\.(m?js|css|woff2?|ttf|otf)$/i.test(url.pathname)||/^(cdn\\.|cdnjs\\.|fonts\\.|unpkg\\.com$|esm\\.sh$)/.test(url.hostname));`,
+    `}`,
+    `/* Lecture vérifiable d'abord (une erreur du CDN n'est jamais gardée), sinon lecture simple */`,
+    `function loadLib(req){`,
+    `  return fetch(req.url,{mode:'cors',credentials:'omit'}).catch(()=>fetch(req)).then(res=>{`,
+    `    if(!res.ok&&res.type!=='opaque')return res;`,
+    `    const copy=res.clone();`,
+    `    return caches.open(LIBS).then(c=>c.put(req.url,copy)).catch(()=>{}).then(()=>res);`,
+    `  });`,
+    `}`,
+    `/* Bibliothèques citées dans index.html : gardées dès l'installation, sans attendre le 2e lancement */`,
+    `function saveLibs(){`,
+    `  return caches.open(CACHE).then(c=>c.match('./index.html')).then(r=>r?r.text():'').then(html=>{`,
+    `    const urls=new Set();`,
+    `    const add=u=>{try{const url=new URL(u.replace(/&amp;/g,'&'));if(isLib(url))urls.add(url.href);}catch(e){}};`,
+    `    for(const m of html.matchAll(/<script[^>]+src=["'](https:[^"']+)/gi))add(m[1]);`,
+    `    for(const m of html.matchAll(/<link[^>]+>/gi)){const h=/stylesheet/i.test(m[0])&&m[0].match(/href=["'](https:[^"']+)/i);if(h)add(h[1]);}`,
+    `    for(const m of html.matchAll(/(?:from|import)\\s*\\(?\\s*["'](https:[^"']+)/g))add(m[1]);`,
+    `    return Promise.all([...urls].slice(0,30).map(u=>caches.open(LIBS).then(c=>c.match(u)).then(hit=>hit||loadLib(new Request(u,{mode:'no-cors'}))).catch(()=>{})));`,
+    `  });`,
+    `}`,
+    ``,
     `self.addEventListener('install',e=>{`,
-    `self.skipWaiting();`,
-    `e.waitUntil(caches.open(CACHE).then(c=>Promise.all(ASSETS.map(a=>c.add(a).catch(()=>{})))));`,
+    `  self.skipWaiting();`,
+    `  const files=caches.open(CACHE).then(c=>Promise.all(ASSETS.map(a=>c.add(new Request(a,{cache:'reload'})).catch(()=>{}))));`,
+    `  e.waitUntil(files.then(()=>Promise.race([saveLibs().catch(()=>{}),new Promise(r=>setTimeout(r,15000))])));`,
     `});`,
     `self.addEventListener('activate',e=>{`,
-    `e.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>k.startsWith(PREFIX)&&k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim()));`,
+    `  /* Uniquement les anciennes versions de CETTE app : les caches sont communs à toutes les apps du site */`,
+    `  const old=k=>k.startsWith(PREFIX)&&/^v\\d+$/.test(k.slice(PREFIX.length))&&k!==CACHE;`,
+    `  e.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(old).map(k=>caches.delete(k)))).then(()=>self.clients.claim()));`,
     `});`,
-    `function keep(req,res){`,
-    `if(res&&(res.ok||res.type==='opaque')&&res.status!==206){`,
-    `const copy=res.clone();`,
-    `caches.open(CACHE).then(c=>c.put(req,copy)).catch(()=>{});`,
-    `}`,
-    `}`,
+    ``,
+    `/* Fichiers de l'app : réseau d'abord, copie gardée si le réseau est lent, coupé ou en erreur */`,
     `function networkFirst(req){`,
-    `return new Promise(resolve=>{`,
-    `let done=false;`,
-    `const fromCache=()=>caches.match(req,{ignoreSearch:true}).then(r=>r||(req.mode==='navigate'?caches.match('./index.html'):undefined));`,
-    `const timer=setTimeout(()=>{fromCache().then(r=>{if(r&&!done){done=true;resolve(r);}});},TIMEOUT);`,
-    `fetch(req).then(res=>{`,
-    `clearTimeout(timer);`,
-    `if(res.ok||res.type==='opaque'){keep(req,res);if(!done){done=true;resolve(res);}return;}`,
-    `if(done)return;`,
-    `fromCache().then(r=>{done=true;resolve(r||res);});`,
-    `}).catch(()=>{`,
-    `clearTimeout(timer);`,
-    `if(done)return;`,
-    `fromCache().then(r=>{done=true;resolve(r||Response.error());});`,
-    `});`,
-    `});`,
+    `  const page=req.mode==='navigate';`,
+    `  const key=new URL(req.url);key.search='';key.hash='';`,
+    `  const fromCache=()=>caches.open(CACHE).then(c=>c.match(key.href).then(r=>r||(page?c.match('./index.html'):undefined)));`,
+    `  return new Promise(resolve=>{`,
+    `    const timer=setTimeout(()=>fromCache().then(r=>{if(r)resolve(r);}),TIMEOUT);`,
+    `    (page?fetch(req,{cache:'no-cache'}):fetch(req)).then(res=>{`,
+    `      clearTimeout(timer);`,
+    `      if(res.type==='opaqueredirect'||res.status===206)return resolve(res);`,
+    `      if(!res.ok)return fromCache().then(r=>resolve(r||res));`,
+    `      const copy=res.clone();`,
+    `      caches.open(CACHE).then(c=>c.put(key.href,copy)).catch(()=>{});`,
+    `      resolve(res);`,
+    `    }).catch(()=>{`,
+    `      clearTimeout(timer);`,
+    `      fromCache().then(r=>resolve(r||Response.error()));`,
+    `    });`,
+    `  });`,
     `}`,
-    `function cacheFirst(req){`,
-    `return caches.match(req).then(hit=>{`,
-    `if(hit)return hit;`,
-    `return fetch(req).then(res=>{keep(req,res);return res;});`,
-    `});`,
+    `/* Bibliothèques : copie gardée servie tout de suite, puis rafraîchie en arrière-plan */`,
+    `function libFirst(e){`,
+    `  return caches.open(LIBS).then(c=>c.match(e.request.url)).then(hit=>{`,
+    `    if(!hit)return loadLib(e.request);`,
+    `    const fresh=loadLib(e.request).catch(()=>hit);`,
+    `    e.waitUntil(fresh);`,
+    `    /* CDN sans lecture vérifiable (Tailwind) : le réseau a 2,5 s, puis la copie prend le relais */`,
+    `    return hit.type==='opaque'?Promise.race([fresh,new Promise(r=>setTimeout(()=>r(hit),TIMEOUT))]):hit;`,
+    `  });`,
     `}`,
     `self.addEventListener('fetch',e=>{`,
-    `const req=e.request;`,
-    `if(req.method!=='GET')return;`,
-    `if(new URL(req.url).origin===self.location.origin){`,
-    `e.respondWith(networkFirst(req));`,
-    `}else if(['script','style','font','image'].includes(req.destination)){`,
-    `e.respondWith(cacheFirst(req));`,
-    `}`,
+    `  const req=e.request;`,
+    `  if(req.method!=='GET')return;`,
+    `  const url=new URL(req.url);`,
+    `  if(url.origin===self.location.origin)e.respondWith(networkFirst(req));`,
+    `  else if(['script','style','font'].includes(req.destination)&&isLib(url))e.respondWith(libFirst(e));`,
     `});`,
+    ``,
     `self.addEventListener('push',e=>{`,
-    `let d={};`,
-    `try{d=e.data?e.data.json():{};}catch(err){d={body:e.data?e.data.text():''};}`,
-    `e.waitUntil(self.registration.showNotification(d.title||${JSON.stringify(appName)},{body:d.body||'',icon:'./icon.png',badge:'./badge.png',tag:d.tag||'app',renotify:true,data:{url:d.url||'./'}}));`,
+    `  let d={};`,
+    `  try{d=e.data?e.data.json():{};}catch(err){d={body:e.data?e.data.text():''};}`,
+    `  e.waitUntil(self.registration.showNotification(d.title||${JSON.stringify(appName)},{body:d.body||'',icon:'./icon.png',badge:'./badge.png',tag:d.tag||'app',renotify:true,data:{url:d.url||'./'}}));`,
     `});`,
     `self.addEventListener('notificationclick',e=>{`,
-    `e.notification.close();`,
-    `const target=new URL((e.notification.data&&e.notification.data.url)||'./',self.location.href).href;`,
-    `e.waitUntil(self.clients.matchAll({type:'window',includeUncontrolled:true}).then(list=>{for(const w of list){if(w.url.startsWith(self.registration.scope)&&'focus' in w)return w.focus();}return self.clients.openWindow(target);}));`,
+    `  e.notification.close();`,
+    `  const target=new URL((e.notification.data&&e.notification.data.url)||'./',self.location.href).href;`,
+    `  e.waitUntil(self.clients.matchAll({type:'window',includeUncontrolled:true}).then(list=>{for(const w of list){if(w.url.startsWith(self.registration.scope)&&'focus' in w)return w.focus();}return self.clients.openWindow(target);}));`,
     `});`
   ].join('\n');
 }
@@ -3401,12 +3508,12 @@ async function watchDeployment(token, since) {
   const tick = async () => {
     if (Date.now() - startedAt > maxMs) {
       stopDeploymentWatch();
-      setLed('green');
-      finishProgress(true);
+      stopProgress();
+      setLed('yellow');
       byId('liveOpenBtn').disabled = false;
-      byId('liveStatusTitle').textContent = 'Application en ligne';
-      byId('liveStatusText').textContent = 'Délai dépassé · site probablement disponible';
-      toast('Site disponible', false, 'done');
+      byId('liveStatusTitle').textContent = 'Mise en ligne non confirmée';
+      byId('liveStatusText').textContent = 'Plus de 4 min · ouvre le site pour vérifier';
+      toast('Mise en ligne non confirmée après 4 min', true);
       return;
     }
 
@@ -3427,18 +3534,20 @@ async function watchDeployment(token, since) {
 
     try {
       // 2. Vérification de secours via l'API Actions (pour les erreurs)
-      const res = await ghFetch(`${GH_API}/repos/${liveOwner}/${liveRepo}/actions/runs?per_page=5`, {
+      const res = await ghFetch(`${GH_API}/repos/${liveOwner}/${liveRepo}/actions/runs?per_page=10`, {
         headers: ghHeaders(token)
       });
       if (!res.ok) return;
 
       const data = await res.json();
-      const run = (data.workflow_runs || []).find(r => new Date(r.created_at).getTime() >= since - 15000);
-      
-      if (run && run.status === 'completed' && run.conclusion !== 'success') {
-        // Le workflow a échoué, mais le site pourrait quand même être en ligne (cache)
-        if (siteLive) return;
-        
+      // Uniquement les déploiements Pages (pas les APK ou EXE), le plus récent d'abord
+      const run = (data.workflow_runs || []).find(r =>
+        /pages/i.test((r.path || '') + ' ' + (r.name || '')) &&
+        new Date(r.created_at).getTime() >= since - 15000
+      );
+
+      // « cancelled » n'est pas une erreur : GitHub annule un déploiement quand un plus récent arrive
+      if (run && run.status === 'completed' && ['failure', 'timed_out', 'startup_failure'].includes(run.conclusion)) {
         stopDeploymentWatch();
         setLed('red');
         finishProgress(false);
@@ -3451,12 +3560,9 @@ async function watchDeployment(token, since) {
       }
 
       // Mise à jour visuelle pendant l'attente
-      if (!siteLive) {
-        setLed('yellow');
-        byId('liveStatusTitle').textContent = 'Déploiement en cours';
-        byId('liveStatusText').textContent = 'GitHub Pages prépare votre application';
-        if (!progressInterval) startProgress();
-      }
+      setLed('yellow');
+      byId('liveStatusTitle').textContent = 'Déploiement en cours';
+      byId('liveStatusText').textContent = 'GitHub Pages prépare votre application';
     } catch (e) {
       console.error(e);
     }
@@ -3495,8 +3601,8 @@ function resetInjectButton(){
 }
 
 async function injectPwaToGitHub() {
-  if (isInjectRunning) {
-    toast('Injection déjà en cours', true);
+  if (isInjectRunning || isForgeRunning) {
+    toast('Envoi déjà en cours', true);
     return;
   }
 
@@ -3536,17 +3642,18 @@ async function injectPwaToGitHub() {
     const { html, hasCustom } = buildPwaHtml(byId('htmlInput').value.trim(), owner, appName);
     if (hasCustom) updateStatus('Script personnalisé inclus.');
 
-    const since = Date.now();
-    await putFile(token, owner, appName, 'index.html', utf8ToBase64(html), 'feat(pwa): injection Mastercode');
-
-    if (icon512) {
+    /* Badge envoyé seulement s'il manque, et avant index.html : un seul déploiement dans le cas courant */
+    const [manifestSha, swSha, badgeSha] = await Promise.all([
+      getFileSha(token, owner, appName, 'manifest.json').catch(() => null),
+      getFileSha(token, owner, appName, 'sw.js').catch(() => null),
+      getFileSha(token, owner, appName, 'badge.png').catch(() => 'inconnu')
+    ]);
+    if (icon512 && !badgeSha) {
       try {
         const badge = await buildBadgeImage();
         if (badge) {
           await putFile(token, owner, appName, 'badge.png', badge, 'feat(pwa): badge de notification');
           updateStatus('✅ badge.png (icône de notification) envoyé.');
-        } else {
-          updateStatus('⚠️ Badge de notification non généré.');
         }
       } catch (e) {
         console.warn('Badge:', e);
@@ -3554,18 +3661,17 @@ async function injectPwaToGitHub() {
       }
     }
 
-    const [manifestSha, swSha] = await Promise.all([
-      getFileSha(token, owner, appName, 'manifest.json').catch(() => null),
-      getFileSha(token, owner, appName, 'sw.js').catch(() => null)
-    ]);
-    if (!manifestSha || !swSha) {
-      updateStatus('⚠️ manifest.json ou sw.js absent : utilisez FORGER.');
-    }
+    const since = Date.now();
+    await putFile(token, owner, appName, 'index.html', utf8ToBase64(html), 'feat(pwa): injection Mastercode');
+
+    const incomplete = !manifestSha || !swSha;
+    if (incomplete) updateStatus('⚠️ manifest.json ou sw.js absent : utilisez FORGER.');
 
     await ensurePages(token, owner, appName);
 
     updateStatus('✅ index.html mis à jour.');
-    toast('Injection PWA terminée');
+    if (incomplete) toast('manifest.json ou sw.js absent : utilise FORGER', true);
+    else toast('Injection PWA terminée');
 
     showLiveButton(owner, appName);
     watchDeployment(token, since);
@@ -3590,8 +3696,8 @@ async function injectPwaToGitHub() {
 }
 
 async function generatePWA() {
-  if (isForgeRunning) {
-    toast('Forge déjà en cours', true);
+  if (isForgeRunning || isInjectRunning) {
+    toast('Envoi déjà en cours', true);
     return;
   }
 
