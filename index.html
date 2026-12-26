@@ -2238,24 +2238,138 @@ function ghHeaders(token){
   };
 }
 
-/* Fetch avec timeout pour éviter les blocages */
-async function ghFetch(url, options = {}, timeoutMs = FETCH_TIMEOUT_MS) {
+/* Nombre de passages en arrière-plan : permet de savoir si une coupure vient d'un changement d'application */
+let awayCount = 0;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+/* Attend que Mastercode soit de nouveau à l'écran (tout de suite s'il y est déjà) */
+function whenVisible(){
+  if(!document.hidden) return Promise.resolve();
+  return new Promise(resolve => {
+    document.addEventListener('visibilitychange', function back(){
+      if(document.hidden) return;
+      document.removeEventListener('visibilitychange', back);
+      resolve();
+    });
+  });
+}
+
+/* Une seule requête, avec timeout pour éviter les blocages. La réponse est lue en entier :
+   une coupure pendant la lecture est donc détectée ici aussi */
+async function ghFetchOnce(url, options, timeoutMs) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const resp = await fetch(url, { ...options, signal: controller.signal });
-    clearTimeout(timeout);
-    return resp;
+    const body = await resp.arrayBuffer();
+    return new Response(body.byteLength ? body : null, {
+      status: resp.status,
+      statusText: resp.statusText,
+      headers: resp.headers
+    });
   } catch (e) {
+    if (e.name !== 'AbortError') throw e;
+    const err = new Error(`Timeout (${Math.round(timeoutMs/1000)}s) : GitHub n'a pas répondu`);
+    err.timeout = true;
+    throw err;
+  } finally {
     clearTimeout(timeout);
-    if (e.name === 'AbortError') throw new Error(`Timeout (${Math.round(timeoutMs/1000)}s) : GitHub n'a pas répondu`);
-    throw e;
+  }
+}
+
+/* Requête relancée si le réseau coupe. Une coupure due au passage sur une autre application
+   ne compte pas comme un échec : on attend le retour, puis on reprend */
+async function ghFetch(url, options = {}, timeoutMs = FETCH_TIMEOUT_MS) {
+  let fails = 0;
+  for (;;) {
+    const away = awayCount, hidden = document.hidden;
+    try {
+      return await ghFetchOnce(url, options, timeoutMs);
+    } catch (e) {
+      if (hidden || document.hidden || awayCount !== away) {
+        await whenVisible();
+        await sleep(800);
+      } else {
+        if (e.timeout || ++fails >= 3) throw e;
+        await sleep(1500 * fails);
+      }
+    }
   }
 }
 
 async function ghErrorMessage(resp){
   try{ const data= await resp.json(); return data.message|| `HTTP ${resp.status}`; }
   catch(e){ return `HTTP ${resp.status}`; }
+}
+/* ========================================================= ENVOI EN COURS ========================================================= */
+/* Gardé dans le téléphone : l'envoi et la vérification reprennent même si Android a fermé Mastercode */
+const JOB_KEY = 'mastercode_job';
+const JOB_RESEND_MS = 10 * 60 * 1000; /* Au-delà, un envoi coupé n'est plus relancé tout seul */
+let jobRetry = false;
+
+function jobGet(){
+  try{
+    const job = JSON.parse(store.getItem(JOB_KEY) || 'null');
+    return job && Date.now() - job.since < 86400000 ? job : null;
+  }catch(e){ return null; }
+}
+function jobSet(job){
+  if(job) store.setItem(JOB_KEY, JSON.stringify(job));
+  else store.removeItem(JOB_KEY);
+}
+/* Empreinte du projet affiché : évite de relancer l'envoi avec un autre code */
+function jobSource(){
+  const text = byId('appName').value.trim() + '|' + iconBg + '|' + byId('htmlInput').value;
+  let h = 0;
+  for(let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 2654435761);
+  return text.length + '-' + (h >>> 0).toString(36);
+}
+/* action : FORGER ou INJECTER */
+function jobStart(action, name){
+  jobSet({ action, name, source: jobSource(), step: 'send', retry: jobRetry, since: Date.now(), commit: '', date: '' });
+  jobRetry = false;
+}
+/* GitHub a accepté le commit : son numéro et sa date servent à vérifier le bon déploiement */
+function jobSent(commit){
+  const job = jobGet();
+  if(!job || !commit) return;
+  job.commit = commit.sha || '';
+  job.date = (commit.committer && commit.committer.date) || '';
+  jobSet(job);
+}
+/* Fin de l'envoi : s'il n'est pas passé à la vérification, c'est qu'il a échoué */
+function jobSendEnd(){
+  const job = jobGet();
+  if(job && job.step === 'send') jobSet(null);
+}
+
+/* Reprend ce qui était en cours : au retour dans Mastercode, au retour du réseau et au lancement */
+function resumeJob(){
+  if(document.hidden || isForgeRunning || isInjectRunning) return;
+  if(deploymentTick){ deploymentTick(); return; }
+
+  const job = jobGet();
+  const token = byId('ghToken').value.trim();
+  if(!job || !token) return;
+
+  if(job.step === 'check'){
+    updateStatus('Reprise de la vérification de ' + job.name + '...', true);
+    showLiveButton(job.owner, job.name);
+    watchDeployment(token, job.since);
+    return;
+  }
+
+  /* Android a fermé Mastercode pendant l'envoi : relancé une seule fois, si c'est récent et si le projet est le même */
+  jobSet(null);
+  if(job.retry || job.source !== jobSource() || Date.now() - job.since > JOB_RESEND_MS){
+    updateStatus('⚠️ Envoi de ' + job.name + ' interrompu : relance ' + job.action + '.', true);
+    toast('Envoi de ' + job.name + ' interrompu : relance ' + job.action, true);
+    return;
+  }
+  toast('Reprise de l\'envoi de ' + job.name);
+  jobRetry = true;
+  if(job.action === 'FORGER') generatePWA();
+  else injectPwaToGitHub();
 }
 
 /* ========================================================= GITHUB API ========================================================= */
@@ -2277,7 +2391,12 @@ async function ensureRepo(token, owner, repo){
     method:'POST', headers: ghHeaders(token),
     body: JSON.stringify({ name:repo, auto_init:true, private: store.getItem('mastercode_private_repo') === '1' })
   });
-  if(!create.ok){ throw new Error(`Création du dépôt échouée : ${ await ghErrorMessage(create) }`); }
+  if(!create.ok){
+    /* Création relancée après une coupure : le dépôt peut déjà exister */
+    const message= await ghErrorMessage(create);
+    const again= await ghFetch(`${GH_API}/repos/${owner}/${repo}`,{ headers: ghHeaders(token) });
+    if(again.status!==200) throw new Error(`Création du dépôt échouée : ${message}`);
+  }
 }
 
 async function getFileSha(token, owner, repo, path){
@@ -2305,6 +2424,7 @@ async function putFile(token, owner, repo, path, contentB64, message){
         body: JSON.stringify(body)
       }, FETCH_TIMEOUT_UPLOAD_MS);
       if (resp.ok) {
+        jobSent(( await resp.json() ).commit);
         return;
       }
       const errMsg = await ghErrorMessage(resp);
@@ -2383,14 +2503,15 @@ async function commitFiles(token, owner, repo, files, message){
         body: JSON.stringify({ message, tree: treeSha, parents: [parentSha] })
       });
       if (!commitResp.ok) throw new Error(`Création du commit échouée : ${ await ghErrorMessage(commitResp) }`);
-      const commitSha = ( await commitResp.json() ).sha;
+      const commit = await commitResp.json();
 
       const updResp = await ghFetch(`${base}/refs/heads/main`, {
         method: 'PATCH',
         headers: ghHeaders(token),
-        body: JSON.stringify({ sha: commitSha, force: false })
+        body: JSON.stringify({ sha: commit.sha, force: false })
       });
       if (updResp.ok) {
+        jobSent(commit);
         if (stale.length) updateStatus(`✅ ${stale.length} ancien(s) écran(s) de lancement supprimé(s).`);
         return;
       }
@@ -3463,14 +3584,20 @@ function showLiveButton(owner, repo) {
   byId('liveStatusTitle').textContent = 'Déploiement en cours';
   byId('liveStatusText').textContent = 'Vérification du site...';
 }
+/* watchId change à chaque arrêt : une ancienne vérification encore en attente ne touche plus à l'écran */
+let watchId = 0;
+let deploymentTick = null;
 function stopDeploymentWatch(){
   if(deploymentInterval) clearInterval(deploymentInterval);
   deploymentInterval=null;
+  deploymentTick=null;
+  watchId++;
 }
 
 async function watchDeployment(token, since) {
   stopDeploymentWatch();
   if (pagesUnavailable) {
+    jobSet(null);
     setLed('green');
     finishProgress(true);
     byId('liveOpenBtn').disabled = true;
@@ -3478,23 +3605,33 @@ async function watchDeployment(token, since) {
     byId('liveStatusText').textContent = 'Dépôt privé · Pages indisponible';
     return;
   }
-  const startedAt = Date.now();
+  /* L'envoi est fini : seule la vérification reste à faire, et elle est gardée en mémoire */
+  const job = { action: '', commit: '', date: '', ...jobGet(), step: 'check', owner: liveOwner, name: liveRepo, since };
+  jobSet(job);
+
+  const myWatch = watchId;
+  const isCurrent = () => myWatch === watchId;
+  /* Ce déploiement contient-il cet envoi ? Même commit, ou lancé nettement après */
+  const isOurs = (sha, date) => job.commit && job.date
+    ? sha === job.commit || new Date(date) - new Date(job.date) > 5000
+    : new Date(date).getTime() >= since - 15000;
+
   const maxMs = 4 * 60 * 1000;
+  let spent = 0;
   const siteUrl = `https://${liveOwner.toLowerCase()}.github.io/${liveRepo}/`;
   let siteLive = false;
 
   const checkSiteLive = async () => {
     try {
-      // Le dernier build Pages doit être postérieur à l'envoi et terminé
+      // Le build Pages de cet envoi (ou un plus récent) doit être terminé
       const b = await ghFetch(`${GH_API}/repos/${liveOwner}/${liveRepo}/pages/builds/latest`, {
         headers: ghHeaders(token)
       });
       if (b.ok) {
         const build = await b.json();
-        const fresh = new Date(build.created_at).getTime() >= since - 15000;
-        if (!fresh || build.status !== 'built') return false;
+        if (!isOurs(build.commit, build.created_at) || build.status !== 'built') return false;
       }
-      const res = await fetch(siteUrl + '?t=' + Date.now(), {
+      const res = await ghFetch(siteUrl + '?t=' + Date.now(), {
         method: 'GET',
         cache: 'no-store',
         redirect: 'follow'
@@ -3506,8 +3643,11 @@ async function watchDeployment(token, since) {
   };
 
   const tick = async () => {
-    if (Date.now() - startedAt > maxMs) {
+    if (spent > maxMs) {
+      await whenVisible();
+      if (!isCurrent()) return;
       stopDeploymentWatch();
+      jobSet(null);
       stopProgress();
       setLed('yellow');
       byId('liveOpenBtn').disabled = false;
@@ -3520,6 +3660,7 @@ async function watchDeployment(token, since) {
     // 1. Vérification directe du site (source de vérité)
     if (!siteLive) {
       siteLive = await checkSiteLive();
+      if (!isCurrent()) return;
       if (siteLive) {
         stopDeploymentWatch();
         setLed('green');
@@ -3527,6 +3668,9 @@ async function watchDeployment(token, since) {
         byId('liveOpenBtn').disabled = false;
         byId('liveStatusTitle').textContent = 'Application en ligne';
         byId('liveStatusText').textContent = 'Site accessible';
+        /* Fini pendant l'absence : le résultat est annoncé au retour */
+        await whenVisible();
+        jobSet(null);
         toast('Site disponible', false, 'done');
         return;
       }
@@ -3537,18 +3681,20 @@ async function watchDeployment(token, since) {
       const res = await ghFetch(`${GH_API}/repos/${liveOwner}/${liveRepo}/actions/runs?per_page=10`, {
         headers: ghHeaders(token)
       });
-      if (!res.ok) return;
+      if (!res.ok || !isCurrent()) return;
 
       const data = await res.json();
       // Uniquement les déploiements Pages (pas les APK ou EXE), le plus récent d'abord
       const run = (data.workflow_runs || []).find(r =>
-        /pages/i.test((r.path || '') + ' ' + (r.name || '')) &&
-        new Date(r.created_at).getTime() >= since - 15000
+        /pages/i.test((r.path || '') + ' ' + (r.name || '')) && isOurs(r.head_sha, r.created_at)
       );
 
       // « cancelled » n'est pas une erreur : GitHub annule un déploiement quand un plus récent arrive
       if (run && run.status === 'completed' && ['failure', 'timed_out', 'startup_failure'].includes(run.conclusion)) {
+        await whenVisible();
+        if (!isCurrent()) return;
         stopDeploymentWatch();
+        jobSet(null);
         setLed('red');
         finishProgress(false);
         byId('liveStatusTitle').textContent = 'Erreur de déploiement';
@@ -3560,6 +3706,7 @@ async function watchDeployment(token, since) {
       }
 
       // Mise à jour visuelle pendant l'attente
+      if (!isCurrent()) return;
       setLed('yellow');
       byId('liveStatusTitle').textContent = 'Déploiement en cours';
       byId('liveStatusText').textContent = 'GitHub Pages prépare votre application';
@@ -3570,16 +3717,20 @@ async function watchDeployment(token, since) {
 
   let ticking = false;
   const safeTick = async () => {
-    if (ticking) return;
+    if (ticking || !isCurrent()) return;
     ticking = true;
+    const t = Date.now();
     try {
       await tick();
     } finally {
+      /* Seul le temps passé à vérifier compte : une absence ne fait pas dépasser la limite */
+      spent += Math.max(5000, Math.min(Date.now() - t, 10000));
       ticking = false;
     }
   };
-  safeTick();
   deploymentInterval = setInterval(safeTick, 5000);
+  deploymentTick = safeTick;
+  safeTick();
 }
 
 function openLiveSite(){
@@ -3594,10 +3745,12 @@ function resetForgeButton(){
   byId('forgeIcon').classList.remove('hidden');
   byId('loader').classList.add('hidden');
   isForgeRunning = false;
+  jobSendEnd();
 }
 function resetInjectButton(){
   byId('injectBtn').disabled = false;
   isInjectRunning = false;
+  jobSendEnd();
 }
 
 async function injectPwaToGitHub() {
@@ -3621,6 +3774,7 @@ async function injectPwaToGitHub() {
 
   haptic(12);
   updateStatus('--- INJECTION PWA ---', true);
+  jobStart('INJECTER', appName);
 
   try {
     try {
@@ -3738,6 +3892,7 @@ async function generatePWA() {
   stopProgress();
   haptic(12);
   updateStatus('--- SEQUENCE MASTERCODE ACTIVÉE ---', true);
+  jobStart('FORGER', appName);
 
   try {
     try {
@@ -3892,6 +4047,13 @@ if(initDescription) byId('appDescription').value = initDescription;
 document.addEventListener('keydown', e=>{
   if(e.key==='Escape'){ closeSwModal(); closeSessionsModal(); closePrefModal(); closeLogoModal(); closeLicModal(); }
 });
+/* Reprise automatique : au retour dans Mastercode, au retour du réseau et au lancement */
+document.addEventListener('visibilitychange', ()=>{
+  if(document.hidden) awayCount++;
+  else setTimeout(resumeJob, 600);
+});
+window.addEventListener('online', ()=>setTimeout(resumeJob, 600));
+setTimeout(resumeJob, 1200);
 
 </script>
 </body>
